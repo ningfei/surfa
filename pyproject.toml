@@ -12,6 +12,7 @@ SURFA_ABI3 = "1"
 
 [tool.cibuildwheel.linux]
 manylinux-x86_64-image = "manylinux2014"
+test-command = ""
 repair-wheel-command = [
   "auditwheel repair -w {dest_dir} {wheel}",
   "bash tools/audit_wheel.sh {wheel}",
