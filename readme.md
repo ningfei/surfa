@@ -1,7 +1,7 @@
 # Surfa
 
-![PyPi Version](https://img.shields.io/pypi/v/surfa?color=lightgrey&style=for-the-badge)
-![Test Status](https://img.shields.io/github/actions/workflow/status/freesurfer/surfa/test.yml?branch=master&label=tests&style=for-the-badge)
+[![GitHub Release](https://img.shields.io/github/v/release/ningfei/surfa?color=lightgrey&style=for-the-badge)](https://github.com/ningfei/surfa/releases)
+[![Build Status](https://img.shields.io/github/actions/workflow/status/ningfei/surfa/cibuildwheel.yml?label=build&style=for-the-badge)](https://github.com/ningfei/surfa/actions/workflows/cibuildwheel.yml)
 
 Surfa is a collection of Python utilities for medical image analysis and mesh-based surface processing. It provides tools that operate on 3D image arrays and triangular meshes with consideration of their representation in a world (or scanner) coordinate system. While broad in scope, surfa is developed with particular emphasis on neuroimaging applications. To install, run:
 
