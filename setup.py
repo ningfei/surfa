@@ -1,16 +1,34 @@
 #!/usr/bin/env python
 
+import os
 import re
 import pathlib
+import platform
 import sys
 
 from setuptools import setup
 from setuptools import dist
 from setuptools.extension import Extension
+#from wheel.bdist_wheel import bdist_wheel
+from setuptools.command.bdist_wheel import bdist_wheel
+
+# https://github.com/joerick/python-abi3-package-sample/blob/main/setup.py
+class bdist_wheel_abi3(bdist_wheel):  # noqa: D101
+    def get_tag(self):  # noqa: D102
+        python, abi, plat = super().get_tag()
+
+        # Only meaningful when we are *actually* building an abi3 wheel.
+        # We target cp311 as the minimum CPython that supports the features
+        # this project relies on for limited API mode.
+        if python.startswith("cp"):
+            return "cp311", "abi3", plat
+
+        return python, abi, plat
+
 
 
 requirements = [
-    'numpy<2.0',
+    'numpy',
     'scipy',
     'nibabel>=2.1',
     'Pillow',
@@ -30,32 +48,34 @@ packages = [
 # base source directory
 base_dir = pathlib.Path(__file__).parent.resolve()
 
-# we don't want to require cython for package install from
-# source distributions, like pypi installs, and the best way I
-# can think of to detect this is by checking if PKG-INFO exists
-cython_build = not base_dir.joinpath('PKG-INFO').is_file()
-
 # configure c extensions
-ext = 'pyx' if cython_build else 'c'
 if sys.platform.startswith('win32'):
-    ext_opts = dict(extra_compile_args=['/MT'])
+    extra_compile_args = ['/O2']
 else:
-    ext_opts = dict(extra_compile_args=['-O3', '-std=c99'])
-extensions = [
-    Extension('surfa.image.interp', [f'surfa/image/interp.{ext}'], **ext_opts),
-    Extension('surfa.mesh.intersection', [f'surfa/mesh/intersection.{ext}'], **ext_opts),
-]
+    extra_compile_args = ['-O3', '-std=c99']
 
-# if building locally or installing from somewhere that isn't
-# an sdist, like directly from github, we'll want to cythonize
-# the pyx files, so cython is a hard requirement here
-if cython_build:
-    from Cython.Build import cythonize
-    extensions = cythonize(extensions, compiler_directives={'language_level' : '3'})
+ext_opts = dict(
+    extra_compile_args=extra_compile_args,
+    define_macros=[('NPY_NO_DEPRECATED_API', 'NPY_1_7_API_VERSION')],
+)
+macros = []
+setup_opts = {}
+
+ABI3 = (os.environ.get("SURFA_ABI3", "0") == "1")
+
+if ABI3 and sys.version_info >= (3, 11) and platform.python_implementation() == "CPython":
+    ext_opts["define_macros"].append(("Py_LIMITED_API", "0x030B0000"))
+    ext_opts["py_limited_api"] = True
+    setup_opts["cmdclass"] = {"bdist_wheel": bdist_wheel_abi3}
+extensions = [
+    Extension('surfa.image.interp', [f'surfa/image/interp.pyx'], **ext_opts),
+    Extension('surfa.mesh.intersection', [f'surfa/mesh/intersection.pyx'], **ext_opts),
+]
 
 # since we interface the c stuff with numpy, it's another hard
 # requirement at build-time
 import numpy as np
+
 include_dirs = [np.get_include()]
 
 # extract the current version
@@ -78,22 +98,31 @@ emphasis on neuroimaging applications.
 setup(
     name='surfa',
     version=version,
+    license='MIT',
+    license_files = ('LICENSE.txt',),
     description='Utilities for medical image and surface processing.',
     long_description=long_description,
+    long_description_content_type='text/x-rst',
     author='Andrew Hoopes',
     author_email='freesurfer@nmr.mgh.harvard.edu',
     url='https://github.com/freesurfer/surfa',
-    python_requires='>=3.6',
+    python_requires='>=3.9',
     packages=packages,
     ext_modules=extensions,
     include_dirs=include_dirs,
-    package_data={'': ['*.pyx'], '': ['*.h']},
+    package_data={'': ['*.pyx', '*.h']},
     install_requires=requirements,
     classifiers=[
         'Development Status :: 3 - Alpha',
-        'License :: OSI Approved :: MIT License',
         'Programming Language :: Python :: 3',
+        'Programming Language :: Python :: 3.9',
+        'Programming Language :: Python :: 3.10',
+        'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
         'Natural Language :: English',
         'Topic :: Scientific/Engineering',
     ],
+    **setup_opts,
 )

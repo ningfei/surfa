@@ -1,12 +1,19 @@
-import os
 import warnings
 import gzip
 import numpy as np
+
+# NumPy compatibility: prefer the numpy boolean scalar dtype object.
+# `np.bool_` exists in both NumPy 1.x and 2.x; keep a fallback for safety.
+if hasattr(np, 'bool_'):
+    _np_bool_dtype = np.bool_  # NumPy 1.x
+else:
+    _np_bool_dtype = np.bool   # NumPy 2.x
 
 from surfa import Volume
 from surfa import Slice
 from surfa import Overlay
 from surfa import Warp
+from surfa import TimeSeries
 from surfa.core.array import pad_vector_length
 from surfa.core.framed import FramedArray
 from surfa.core.framed import FramedArrayIntents
@@ -161,11 +168,11 @@ def save_framed_array(arr, filename, fmt=None, intent=FramedArrayIntents.mri):
         if iop.name != 'curv':
             filename = iop.enforce_extension(filename)
 
-    # pass intent if iop() is an instance of MGHArrayIO
-    if (isinstance(iop(), MGHArrayIO)):
+    # pass intent if iop() is an instance of MGHArrayIO or NiftiArrayIO
+    if (isinstance(iop(), MGHArrayIO) or isinstance(iop(), NiftiArrayIO)):
        iop().save(arr, filename, intent=intent)
     else:
-        iop().save(arr, filename)
+       iop().save(arr, filename)
 
 
 def framed_array_from_4d(atype, data):
@@ -185,10 +192,13 @@ def framed_array_from_4d(atype, data):
         Squeezed framed array.
     """
     # this code is a bit ugly - it does the job but should probably be cleaned up
-    if atype == Volume:
+    if atype == Volume or atype == TimeSeries:
         return atype(data)
     if atype == Warp:
         if data.ndim == 4 and data.shape[-1] == 2:
+            data = data.squeeze(-2)
+        elif (data.ndim == 5):
+            # this must be NIFTI_INTENT_DISPVECT, which has shape [5, c, r, s, 1, 3]
             data = data.squeeze(-2)
         return atype(data)
     # slice
@@ -261,7 +271,7 @@ class MGHArrayIO(protocol.IOProtocol):
         with fopen(filename, 'rb') as file:
 
             # read version number, retrieve intent
-            intent = read_bytes(file, '>i4', 1) >> 8 & 0xff
+            intent = read_bytes(file, '>i4', 1) >> 8 & 0xffff
 
             # read shape and type info
             shape = read_bytes(file, '>u4', 4)
@@ -271,9 +281,11 @@ class MGHArrayIO(protocol.IOProtocol):
             # read geometry
             geom_params = {}
             unused_header_space = 254
-            valid_geometry = bool(read_bytes(file, '>u2'))
+            # the goodRASflag is a signed short: freesurfer writes -1 when the
+            # geometry is invalid and, like mghRead, we only trust it when > 0
+            valid_geometry = bool(read_bytes(file, '>i2') > 0)
 
-            # ignore geometry if flagged as invalid
+            # ignore geometry if flagged as invalid (1 mm coronal default)
             if valid_geometry:
                 geom_params = dict(
                     voxsize=read_bytes(file, '>f4', 3),
@@ -297,7 +309,7 @@ class MGHArrayIO(protocol.IOProtocol):
             scan_params = {}
             fbytes = file.read(np.dtype('>f4').itemsize)
             if fbytes:
-                scan_params['tr'] = np.fromstring(fbytes, dtype='>f4')
+                scan_params['tr'] = np.frombuffer(fbytes, dtype='>f4')
                 scan_params['fa'] = read_bytes(file, dtype='>f4')
                 scan_params['te'] = read_bytes(file, dtype='>f4')
                 scan_params['ti'] = read_bytes(file, dtype='>f4')
@@ -352,6 +364,16 @@ class MGHArrayIO(protocol.IOProtocol):
                     arr.metadata['target-valid'] = valid
                     arr.metadata['target-fname'] = fname
 
+                # gcamorph src & trg geoms (mgz warp)
+                elif tag == fsio.tags.gcamorph_geom_plusshear:
+                    arr.source, valid, fname = read_geom(file, shearless=False)
+                    arr.metadata['source-valid'] = valid
+                    arr.metadata['source-fname'] = fname
+
+                    arr.target, valid, fname = read_geom(file, shearless=False)
+                    arr.metadata['target-valid'] = valid
+                    arr.metadata['target-fname'] = fname
+
                 # gcamorph meta (mgz warp: int int float)
                 elif tag == fsio.tags.gcamorph_meta:
                     arr.format = read_bytes(file, dtype='>i4')
@@ -394,8 +416,8 @@ class MGHArrayIO(protocol.IOProtocol):
 
             # determine supported dtype to save as (order here is very important)
             type_map = {
+                _np_bool_dtype: 0,
                 np.uint8: 0,
-                np.bool8: 0,
                 np.int32: 1,
                 np.floating: 3,
                 np.int16: 4,
@@ -413,7 +435,7 @@ class MGHArrayIO(protocol.IOProtocol):
 
             # begin writing header
             intent = arr.metadata.get('intent', intent)
-            version = ((intent & 0xff) << 8) | 1  # encode intent in version
+            version = ((intent & 0xffff) << 8) | 1  # encode intent in version
             write_bytes(file, version, '>u4')  # version
             write_bytes(file, shape, '>u4')  # shape
             write_bytes(file, dtype_id, '>u4')  # MGH data type
@@ -463,8 +485,10 @@ class MGHArrayIO(protocol.IOProtocol):
             write_bytes(file, arr.metadata.get('field-strength', 0.0), '>f4')
 
             # gcamorph geom and gcamorph meta for mgz warp
+            # output both fsio.tags.gcamorph_geom and fsio.tags.gcamorph_geom_plusshear
             if intent == FramedArrayIntents.warpmap:
                 # gcamorph src & trg geoms (mgz warp)
+                # fsio.tags.gcamorph_geom
                 fsio.write_tag(file, fsio.tags.gcamorph_geom)
                 write_geom(file,
                            geom=arr.source,
@@ -474,6 +498,21 @@ class MGHArrayIO(protocol.IOProtocol):
                            geom=arr.target,
                            valid=arr.metadata.get('target-valid', True),
                            fname=arr.metadata.get('target-fname', ''))
+
+                # fsio.tags.gcamorph_geom_plusshear
+                # gcamorph_geom_plusshear has a length, datalength needs to be consistent with write_geom()
+                datalength = 1200
+                fsio.write_tag(file, fsio.tags.gcamorph_geom_plusshear, datalength)
+                write_geom(file,
+                           geom=arr.source,
+                           valid=arr.metadata.get('source-valid', True),
+                           fname=arr.metadata.get('source-fname', ''),
+                           shearless=False)
+                write_geom(file,
+                           geom=arr.target,
+                           valid=arr.metadata.get('target-valid', True),
+                           fname=arr.metadata.get('target-fname', ''),
+                           shearless=False)
 
                 # gcamorph meta (mgz warp: int int float)
                 fsio.write_tag(file, fsio.tags.gcamorph_meta, 12)
@@ -536,6 +575,16 @@ class NiftiArrayIO(protocol.IOProtocol):
         data = np.asanyarray(nii.dataobj)
         arr = framed_array_from_4d(atype, data)
         if isinstance(arr, FramedImage):
+            if (atype == Warp):
+                """
+                assert (nii.header['intent_code'] == self.nib.nifti1.intent_codes['NIFTI_INTENT_DISPVECT']), \
+                    f"To load {filename} as Warp, it must have intent code 'NIFTI_INTENT_DISPVECT' ({self.nib.nifti1.intent_codes['NIFTI_INTENT_DISPVECT']})"
+                """
+                if (nii.header['intent_code'] == self.nib.nifti1.intent_codes['NIFTI_INTENT_DISPVECT']):
+                    # the displacement field vector is in ras space
+                    # if the .nii.gz has FS nifti1 header extension, the format will also be updated in FSNifti1Extension.update_framedimage()
+                    arr.format = Warp.Format.disp_ras
+
             voxsize = nii.header['pixdim'][1:4]
             arr.geom.update(vox2world=nii.affine, voxsize=voxsize)
             arr.metadata['qform_code'] = int(nii.header['qform_code'])
@@ -565,7 +614,6 @@ class NiftiArrayIO(protocol.IOProtocol):
             # handle nifti1 header extension
             niiextsions = nii.header.extensions
             if (not niiextsions):
-                print("[DEBUG] NiftiArrayIO.load(): no header extensions found!")
                 return arr
             
             # try to find freesurfer nifti1 header extension
@@ -600,7 +648,7 @@ class NiftiArrayIO(protocol.IOProtocol):
                 
         return arr
 
-    def save(self, arr, filename):
+    def save(self, arr, filename, intent=FramedArrayIntents.mri):
         """
         Write array to a nifti file.
 
@@ -613,27 +661,38 @@ class NiftiArrayIO(protocol.IOProtocol):
         """
         is_image = isinstance(arr, FramedImage)
 
+        intent = arr.metadata.get('intent', intent)
+        if (intent == FramedArrayIntents.warpmap):
+            assert (isinstance(arr, Warp)), "arr needs to be a Warp object"
+            arr = arr.convert(format=Warp.Format.disp_ras)
+            shape = np.ones(5, dtype=np.int64)
+            shape[:arr.basedim] = arr.baseshape
+            shape[-2] = 1
+            shape[-1] = arr.nframes
+        else:
+            # shape must be padded, so let's pad with 4 ones then chop down to 3 dimensions if needed
+            shape = np.ones(4, dtype=np.int64)
+            shape[:arr.basedim] = arr.baseshape
+            shape[-1] = arr.nframes
+            if arr.nframes == 1:
+                shape = shape[:-1]
+
         # convert to a valid output type (for now this is only bool but there are probably more)
         type_map = {
-            np.bool8: np.uint8,
+            _np_bool_dtype: np.uint8,
         }
         dtype_id = next((i for dt, i in type_map.items() if np.issubdtype(arr.dtype, dt)), None)
         data = arr.data if dtype_id is None else arr.data.astype(dtype_id)
 
-        # shape must be padded, so let's pad with 4 ones then chop down to 3 dimensions if needed
-        shape = np.ones(4, dtype=np.int64)
-        shape[:arr.basedim] = arr.baseshape
-        shape[-1] = arr.nframes
-        if arr.nframes == 1:
-            shape = shape[:-1]
-
         # make image object and complete header data
         nii = self.nib.Nifti1Image(data.reshape(shape), np.eye(4))
+        if (intent == FramedArrayIntents.warpmap):
+           nii.header.set_intent(self.nib.nifti1.intent_codes['NIFTI_INTENT_DISPVECT']) 
 
         # initialize spatial and temporal spacing
         nii.header['pixdim'][:] = 1
         nii.header['pixdim'][4] = arr.metadata.get('frame_dim', 1)
-        
+
         tr = arr.metadata.get('tr')
         if (tr is not None):
             nii.header['pixdim'][4] = tr / 1000.0
@@ -745,7 +804,7 @@ class FreeSurferAnnotationIO(protocol.IOProtocol):
         # cache the zero value annotations (unknown labels)
         unknown_mask = data == 0
 
-        # conver annotation values to corresponding label values
+        # convert annotation values to corresponding label values
         mapping = self.labels_to_mapping(labels)
         ds = np.argsort(mapping)
         pos = np.searchsorted(mapping[ds], data)
@@ -770,7 +829,7 @@ class FreeSurferAnnotationIO(protocol.IOProtocol):
             Target file path.
         """
         if not isinstance(arr, Overlay):
-            raise ValueError(f'can only save 1D overlays as annotations, but got array type {typle(arr)}')
+            raise ValueError(f'can only save 1D overlays as annotations, but got array type {type(arr)}')
 
         if not np.issubdtype(arr.dtype, np.integer):
             raise ValueError(f'annotations must have integer dtype, but overlay has dtype {arr.dtype}')
@@ -785,7 +844,7 @@ class FreeSurferAnnotationIO(protocol.IOProtocol):
 
         # make sure all indices exist in the label lookup
         cleaned = arr.data[np.logical_not(unknown_mask)]
-        found = np.in1d(cleaned, list(arr.labels.keys()))
+        found = np.isin(cleaned, list(arr.labels.keys()))
         if not np.all(found):
             missing = list(np.unique(cleaned[found == False]))
             raise ValueError('cannot save overlay as annotation because it contains the following values '

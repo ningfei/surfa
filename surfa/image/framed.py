@@ -1,4 +1,3 @@
-import os
 import warnings
 import numpy as np
 
@@ -11,6 +10,7 @@ from surfa.core import stack
 from surfa.core.framed import FramedArray
 from surfa.core.array import pad_vector_length
 from surfa.core.array import check_array
+from surfa.core.array import convert_from_tensor
 from surfa.core.slicing import sane_slicing
 from surfa.core.slicing import slicing_parameters
 from surfa.core.slicing import fit_slicing_to_shape
@@ -30,7 +30,7 @@ class FramedImage(FramedArray):
     def __init__(self, basedim, data, geometry=None, **kwargs):
         """
         Abstract class defining an ND image array with data frames and associated geometry (i.e. data
-        elements have a mapable relationship to a world-space coordinate system). This base class includes
+        elements have a mappable relationship to a world-space coordinate system). This base class includes
         generic support for 3D and 2D FramedArray classes, which are later defined by Volume and Slice classes.
 
         Parameters
@@ -208,7 +208,7 @@ class FramedImage(FramedArray):
 
         Parameters
         ----------
-        margin : int of sequence of int
+        margin : int or sequence of int
             Add a margin to the bounding box in units of voxels. The margin will not
             extend beyond the base image shape.
 
@@ -219,19 +219,26 @@ class FramedImage(FramedArray):
         """
         mask = self.max(frames=True).data > 0
         if not np.any(mask):
-            return tuple([slice(0, s) for s in mask.shape])
-        from scipy.ndimage import find_objects
-        cropping = find_objects(mask)[0]
-        if margin is not None:
-            margin = np.repeat(margin, self.basedim) if np.isscalar(margin) else np.asarray(margin)
-            check_array(margin, ndim=1, shape=self.basedim, name='bbox margin')
-            if not np.issubdtype(margin.dtype, np.integer):
-                raise ValueError('only integers can be used for valid bbox margins')
-            start = [max(0, c.start - margin[i]) for i, c in enumerate(cropping)]
-            stop  = [min(self.baseshape[i], c.stop + margin[i]) for i, c in enumerate(cropping)]
-            step  = [c.step for c in cropping]
-            cropping = tuple([slice(*s) for s in zip(start, stop, step)])
-        return cropping
+            return tuple(slice(0, s) for s in mask.shape)
+
+        if margin is None:
+            margin = 0
+
+        if np.isscalar(margin):
+            margin = [margin] * self.basedim
+
+        margin = np.asarray(margin)
+        check_array(margin, ndim=1, shape=self.basedim, name='bbox margin')
+        if not np.issubdtype(margin.dtype, np.integer):
+            raise TypeError('bbox margin has non-integer type')
+
+        ind = np.nonzero(mask)
+        low = np.min(ind, axis=-1)
+        upp = np.max(ind, axis=-1)
+
+        low = (max(i - m, 0) for i, m in zip(low, margin))
+        upp = (min(i + m, d - 1) for i, m, d in zip(upp, margin, self.baseshape))
+        return tuple(slice(a, b + 1) for a, b in zip(low, upp))
 
     def crop_to_bbox(self, margin=None, crop_like=None):
         """
@@ -259,6 +266,28 @@ class FramedImage(FramedArray):
         else:
             return self[self.bbox(margin=margin)]
 
+        
+    """
+    surfa.Volume.resize() and freesurfer MRIupsampledN()/MRIdownsampleN() works differently.
+    
+    surfa.Volume.resize() logic:
+    1. keep the original image 'rotation' and 'center' parameters when computing the resampled image geom
+    2. resampled image crs0 remains the same as originial image. This may cause all voxels to be interpolated
+    3. force the originial and resampled image in the same RAS space when computing target-source vox2vox matrix
+    4. by default, 'linear' interpolation method is used
+ 
+    MRIupsampledN()/MRIdownsampleN() logic:
+    1. the RAS of a voxel is at the center of the voxel, so the image corner is located at CRS = [-.5 -.5 -.5]
+    2. the center of the resampled image crs0 = -0.5 + 1.0 / (2 * factor) in originial image voxel space (generally used in FS code)
+    3. the original and resampled images share the same RAS space (implicit)
+    4. the resampled image p0ras can be computed as p0ras = aff_orig @ crs0
+    5. re-compute the resampled image 'center' parameters after correcting p0ras of aff_resampled
+    6. The way the offset/center is set up, some voxels will fall in the same spot as the original volume which means they will not have any interpolation effects. 
+ 
+    The target vox2ras from surfa.Volume.resize() and freesurfer MRIupsampledN()/MRIdownsampleN() are different, 
+    but they share the same RAS space. Because the resulting target-source vox2vox is different, surfa.Volume.resize() 
+    interpolates the voxel values from locations that are different from MRIupsampledN()/MRIdownsampleN().
+    """
     def resize(self, voxsize, method='linear', copy=True):
         """
         Reslice image to a specified voxel size.
@@ -298,6 +327,11 @@ class FramedImage(FramedArray):
         target_shape = np.asarray(self.geom.voxsize, dtype='float') * baseshape3D / voxsize
         target_shape = tuple(np.ceil(target_shape).astype(int))
 
+        """
+        'target_geom' is computed differently than freesurfer MRIupsampledN()/MRIdownsampleN().
+        The resulting target-source vox2vox is different. surfa.Volume.resize() interpolates 
+        the voxel values from locations that are different from MRIupsampledN()/MRIdownsampleN()
+        """
         target_geom = ImageGeometry(
             shape=target_shape,
             voxsize=voxsize,
@@ -370,7 +404,7 @@ class FramedImage(FramedArray):
                 target_stop -= delta
                 source_stop -= delta
 
-                # convert to actual array slicings
+                # convert to actual array slices
                 target_slicing = tuple([slice(a, b) for a, b in zip(target_start, target_stop)])
                 source_slicing = tuple([slice(a, b) for a, b in zip(source_start, source_stop)])
 
@@ -442,7 +476,7 @@ class FramedImage(FramedArray):
 
         raise ValueError("Pass \'trf\' as either an Affine or Warp object")
 
-    def reorient(self, orientation, copy=True):
+    def reorient(self, orientation, copy=True, inplace=False):
         """
         Realigns image data and world matrix to conform to a specific slice orientation.
 
@@ -452,6 +486,8 @@ class FramedImage(FramedArray):
             Case-insensitive orientation string.
         copy : bool
             Return copy of image even if target orientation is already satisfied.
+        inplace : bool
+            Reorient the image data in place if it is True.
 
         Returns
         -------
@@ -475,19 +511,44 @@ class FramedImage(FramedArray):
         world_axes_src = get_world_axes(src_matrix[:self.basedim, :self.basedim])
 
         voxsize = np.asarray(self.geom.voxsize)
-        voxsize = voxsize[world_axes_src][world_axes_trg]
+        voxsize_swapped = np.ones(self.basedim)
+        for i in range(self.basedim):
+            c1 = trg_orientation[i]
+            for j in range(self.basedim):
+                c2 = src_orientation[j]
+                if ((c1 in 'RL' and c2 in 'RL') or
+                    (c1 in 'AP' and c2 in 'AP') or
+                    (c1 in 'SI' and c2 in 'SI')):
+                    voxsize_swapped[i] = voxsize[j]
+                    break
+        voxsize = voxsize_swapped
 
         # initialize new
-        data = self.data.copy()
-        affine = self.geom.vox2world.matrix.copy()
+        if (not inplace):
+            data = self.data.copy()
+            affine = self.geom.vox2world.matrix.copy()
+        else:
+            data = self.data
+            self.geom.vox2world.matrix.flags.writeable = True
+            affine = self.geom.vox2world.matrix            
 
         # align axes
         affine[:, world_axes_trg] = affine[:, world_axes_src]
         for i in range(self.basedim):
             if world_axes_src[i] != world_axes_trg[i]:
                 data = np.swapaxes(data, world_axes_src[i], world_axes_trg[i])
-                swapped_axis_idx = np.where(world_axes_src == world_axes_trg[i])
-                world_axes_src[swapped_axis_idx], world_axes_src[i] = world_axes_src[i], world_axes_src[swapped_axis_idx]
+                # NumPy 2.x no longer supports mixed scalar/sequence tuple-assignment
+                # with np.where tuple indexing here, so resolve a scalar index first.
+                swapped_axis_idx = np.where(world_axes_src == world_axes_trg[i])[0]
+                if swapped_axis_idx.size == 0:
+                    raise RuntimeError(
+                        "Failed to resolve source axis during reorientation."
+                    )
+                swapped_axis = int(swapped_axis_idx[0])
+                world_axes_src[swapped_axis], world_axes_src[i] = (
+                    world_axes_src[i],
+                    world_axes_src[swapped_axis],
+                )
 
         # align directions
         dot_products = np.sum(affine[:3, :3] * trg_matrix[:3, :3], axis=0)
@@ -497,12 +558,18 @@ class FramedImage(FramedArray):
                 affine[:, i] = - affine[:, i]
                 affine[:3, 3] = affine[:3, 3] - affine[:3, i] * (data.shape[i] - 1)
 
-        # update geometry
-        target_geom = ImageGeometry(
-            shape=data.shape[:3],
-            vox2world=affine,
-            voxsize=voxsize)
-        return self.new(data, target_geom)
+        if (not inplace):
+            # update geometry
+            target_geom = ImageGeometry(
+                shape=data.shape[:3],
+                vox2world=affine,
+                voxsize=voxsize)
+            return self.new(data, target_geom)
+        else:
+            self.geom = ImageGeometry(shape=data.shape[:3], voxsize=voxsize, vox2world=affine)
+            self.data = data
+            return self
+
 
     def reshape(self, shape, center='image', copy=True):
         """
@@ -579,7 +646,7 @@ class FramedImage(FramedArray):
 
     def fit_to_shape(self, shape, center=None, copy=True):
         """
-        This is an alias to `reshape()` for backwards compatability.
+        This is an alias to `reshape()` for backwards compatibility.
 
         Parameters
         ----------
@@ -806,6 +873,70 @@ class FramedImage(FramedArray):
         dt = lambda x: scipy.ndimage.distance_transform_edt(x, sampling=sampling)
         sdt = lambda x: dt(1 - x) - dt(x)
         return stack([self.new(sdt(self.framed_data[..., i])) for i in range(self.nframes)])
+    
+    def extract_sub_images(self, sub_shape):
+        """
+        Extract a list of sub images from the FramedImage with shape 'sub_shape'
+
+        Parameters
+        ----------
+        sub_shape : array like
+            Shape to be given to the sub images that are extracted
+
+        Returns
+        -------
+        list of FramedImages
+            sub images
+        """
+        
+        # ensure valid shape for the sub images
+        if len(sub_shape) != self.basedim:
+            raise ValueError('Image and sub_shape must have same dimensions')
+
+        img_shape = np.array(self.shape)
+        sub_shape = np.array(sub_shape)
+
+        # find number of slices to take in each dim
+        to_slice = img_shape // sub_shape
+        
+        # get the the 'ordered pairs' of all croppings
+        indices = [len(range(int(to_slice[d]))) for d in range(len(img_shape))]
+        
+        sub_volumes = []
+        # extract all the sub images
+        for idx in np.ndindex(*indices):
+            slices = tuple(slice(sub_shape[d] * idx[d], sub_shape[d] * (idx[d] + 1)) for d in range(len(sub_shape)))
+            sub_volumes.append(self[slices])
+    
+        return sub_volumes
+
+
+    def erase_hemi(self, aseg, thresh=1, hemi="lh"):
+        cc_coords = np.where((aseg.data >= 251) * (aseg.data <= 255)) 
+        cmat = np.array([[x, y, z] for x, y, z in zip(cc_coords[0], cc_coords[1], cc_coords[2])])
+        cc_center = cmat.mean(axis=0)
+        
+        cov = np.cov(np.swapaxes(cmat, 0, 1))
+        eig = np.linalg.eig(cov)
+        eigvec_norm = np.real(eig[1]) / np.linalg.norm(eig[1])
+        eig_norm = np.real(eig[0])
+        plane_norm = eigvec_norm[-1] / np.linalg.norm(eigvec_norm[-1])
+        if plane_norm[np.argmax(abs(plane_norm))] < 0:
+            plane_norm *= -1   # dir of eigvec is otherwise arbitrary
+
+        all_coords = np.where(self.data >= 0)
+        x0, y0, z0 = cc_center
+        all_cmat = np.array([[x-x0, y-y0, z-z0] \
+            for x, y, z in zip(all_coords[0], all_coords[1], all_coords[2])])
+        nx, ny, nz = plane_norm
+        dots = np.array([dx*nx + dy*ny + dz*nz for dx, dy, dz in all_cmat])
+
+        if (hemi == "lh"):
+           mask = np.reshape(dots, self.shape) <= thresh 
+        else:
+           mask = np.reshape(dots, self.shape) >= thresh
+
+        return self.new((self.data * mask))
 
 
 class Slice(FramedImage):
@@ -874,11 +1005,24 @@ def cast_image(obj, allow_none=True, copy=False, fallback_geom=None):
     if isinstance(obj, FramedImage):
         return obj.copy() if copy else obj
 
+    if hasattr(obj, 'detach') and hasattr(obj, 'numpy'):
+        obj = convert_from_tensor(obj)
+
     if getattr(obj, '__array__', None) is not None:
         return Volume(np.array(obj), geometry=fallback_geom)
 
-    # as a final test, check if the input is possibly a nibabel image
-    # we don't want nibabel to be required though, so ignore import errors
+    # check if the input is a voxel volume
+    try:
+        import voxel as vx
+        if isinstance(obj, vx.Volume):
+            data = obj.tensor.movedim(0, -1).cpu().detach().numpy()
+            matrix = obj.geometry.tensor.cpu().detach().numpy()
+            geometry = ImageGeometry(data.shape[:3], vox2world=matrix)
+            return Volume(data, geometry=geometry)
+    except ImportError:
+        pass
+
+    # as a final test, check if the input is a nibabel image
     try:
         import nibabel as nib
         if isinstance(obj, nib.spatialimages.SpatialImage):

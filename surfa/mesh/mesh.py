@@ -1,4 +1,3 @@
-import os
 import warnings
 import numpy as np
 from copy import deepcopy
@@ -8,6 +7,7 @@ from scipy.sparse import coo_matrix
 from surfa.core.array import check_array
 from surfa.core.array import normalize
 from surfa.core.array import make_writeable
+from surfa.system import kdtree_workers
 from surfa.mesh.cache import cached_mesh_property
 from surfa.mesh.overlay import cast_overlay
 from surfa.mesh.overlay import Overlay
@@ -275,7 +275,7 @@ class Mesh:
     @cached_mesh_property
     def triangles(self):
         """
-        Triangle coordinate arrary with shape (F, 3, 3). This parameter is
+        Triangle coordinate array with shape (F, 3, 3). This parameter is
         recomputed upon retrieval if the mesh changes.
         """
         return self.vertices[self.faces]
@@ -410,7 +410,7 @@ class Mesh:
         """
         return cKDTree(self.vertices)
 
-    def nearest_vertex(self, points, k=1):
+    def nearest_vertex(self, points, k=1, workers=None):
         """
         Locate the nearest `k` vertices from a point or list of points.
 
@@ -420,6 +420,10 @@ class Mesh:
             Point or list of points to query.
         k : int, optional
             Number of nearest vertices to search for.
+        workers : int, optional
+            Number of threads for the KD-tree query: -1 for all CPUs or a positive
+            integer. If None (default), the `SURFA_NUM_THREADS` environment variable
+            is used, and all CPUs if it is not set.
 
         Returns
         -------
@@ -428,7 +432,7 @@ class Mesh:
         dists : (n,) float
             Distance to vertex.
         """
-        dist, nn = self.kdtree.query(points, k=k, workers=-1)
+        dist, nn = self.kdtree.query(points, k=k, workers=kdtree_workers(workers))
         return (nn, dist)
 
     def smooth_overlay(self, overlay, iters=10, step=0.5, weighted=True, pinned=None):
@@ -532,31 +536,35 @@ class Mesh:
             raise ValueError(f'expected overlay to have {self.nfaces} points to match '
                              f'the number of mesh faces, but instead got {overlay.shape[0]}')
         overlay = cast_overlay(overlay)
-  
+
         shape = (self.nvertices, overlay.nframes)
+        # Scalar overlays are stored as (nfaces,), whereas the accumulation
+        # buffer always has an explicit frame axis. Restore that axis before
+        # the indexed reductions so that the values broadcast exactly.
+        values = np.asarray(overlay).reshape(self.nfaces, overlay.nframes)
 
         method = str(method).lower()
         if method == 'mean':
             buffer = np.zeros(shape)
-            np.add.at(buffer, self.faces[:, 0], overlay)
-            np.add.at(buffer, self.faces[:, 1], overlay)
-            np.add.at(buffer, self.faces[:, 2], overlay)
+            np.add.at(buffer, self.faces[:, 0], values)
+            np.add.at(buffer, self.faces[:, 1], values)
+            np.add.at(buffer, self.faces[:, 2], values)
             buffer /= np.bincount(self.faces.flat).reshape(-1, 1)
         elif method == 'max':
             buffer = np.full(shape, overlay.min(), dtype=overlay.dtype)
-            np.maximum.at(buffer, self.faces[:, 0], overlay)
-            np.maximum.at(buffer, self.faces[:, 1], overlay)
-            np.maximum.at(buffer, self.faces[:, 2], overlay)
+            np.maximum.at(buffer, self.faces[:, 0], values)
+            np.maximum.at(buffer, self.faces[:, 1], values)
+            np.maximum.at(buffer, self.faces[:, 2], values)
         elif method == 'min':
             buffer = np.full(shape, overlay.max(), dtype=overlay.dtype)
-            np.minimum.at(buffer, self.faces[:, 0], overlay)
-            np.minimum.at(buffer, self.faces[:, 1], overlay)
-            np.minimum.at(buffer, self.faces[:, 2], overlay)
+            np.minimum.at(buffer, self.faces[:, 0], values)
+            np.minimum.at(buffer, self.faces[:, 1], values)
+            np.minimum.at(buffer, self.faces[:, 2], values)
         elif method == 'sum':
             buffer = np.zeros(shape, dtype=overlay.dtype)
-            np.add.at(buffer, self.faces[:, 0], overlay)
-            np.add.at(buffer, self.faces[:, 1], overlay)
-            np.add.at(buffer, self.faces[:, 2], overlay)
+            np.add.at(buffer, self.faces[:, 0], values)
+            np.add.at(buffer, self.faces[:, 1], values)
+            np.add.at(buffer, self.faces[:, 2], values)
         else:
             raise ValueError(f'unknown method `{method}`, expected one of: mean/min/max/sum')
 
@@ -601,7 +609,7 @@ class Mesh:
 
         return overlay.new(reduced)
 
-    def find_self_intersecting_faces(self, knn=50, overlay=False):
+    def find_self_intersecting_faces(self, knn=50, overlay=False, workers=None):
         """
         Locate any faces in the mesh topology that are self-intersecting with each other.
         To fix these intersections, see `mesh.remove_self_intersections`.
@@ -613,6 +621,10 @@ class Mesh:
             should be sufficient for most meshes.
         overlay : bool
             If this is enabled, the return value will be a face overlay marking intersecting faces.
+        workers : int, optional
+            Number of threads for the KD-tree query: -1 for all CPUs or a positive
+            integer. If None (default), the `SURFA_NUM_THREADS` environment variable
+            is used, and all CPUs if it is not set.
 
         Returns
         -------
@@ -623,11 +635,11 @@ class Mesh:
 
         # we want to compute an triangle intersection test between nearby faces, so
         # build a kd tree for the centers of each triangle and lookup closest pairs.
-        # the intesection code will be smart enough to ignore self-referencing hits
+        # the intersection code will be smart enough to ignore self-referencing hits
         # as well as immediate neighboring faces
         centers = self.triangles.mean(1)
         knn = min([centers.shape[0], knn])
-        _, neighbors = cKDTree(centers).query(centers, k=knn, workers=-1)
+        _, neighbors = cKDTree(centers).query(centers, k=knn, workers=kdtree_workers(workers))
 
         # given this list of neighboring faces, compute triangle-triangle intersections
         neighbors = np.ascontiguousarray(neighbors.astype(np.int32))
@@ -639,7 +651,8 @@ class Mesh:
             return intersecting
         return selected[intersecting]
 
-    def remove_self_intersections(self, smoothing_iters=2, global_iters=50, knn=50, verbose=False):
+    def remove_self_intersections(self, smoothing_iters=2, global_iters=50, knn=50, verbose=False,
+                                  workers=None):
         """
         Remove self-intersecting faces in the mesh by smoothing the vertex positions
         of offending triangles.
@@ -657,6 +670,10 @@ class Mesh:
             should be sufficient for most meshes.
         verbose : bool
             Print intersection information throughout the removal process.
+        workers : int, optional
+            Number of threads for the KD-tree query: -1 for all CPUs or a positive
+            integer. If None (default), the `SURFA_NUM_THREADS` environment variable
+            is used, and all CPUs if it is not set.
 
         Returns
         -------
@@ -673,10 +690,10 @@ class Mesh:
         for iteration in range(global_iters):
             # we want to compute an triangle intersection test between nearby faces, so
             # build a kd tree for the centers of each triangle and lookup closest pairs.
-            # the intesection code will be smart enough to ignore self-referencing hits
+            # the intersection code will be smart enough to ignore self-referencing hits
             # as well as immediate neighboring faces
             centers = vertices[faces].mean(1)
-            _, neighbors = cKDTree(centers).query(centers, k=knn, workers=-1)
+            _, neighbors = cKDTree(centers).query(centers, k=knn, workers=kdtree_workers(workers))
             neighbors = np.ascontiguousarray(neighbors).astype(np.int32)
 
             # within each global loop is a set of local iterations, which operate only on a narrowed
@@ -707,7 +724,7 @@ class Mesh:
                 pinned = self.face_to_vertex_overlay(pinned, method='min')
 
                 # if we've gone through multiple global iterations without a solution, we can
-                # try more extreme appraoches by smoothing all vertices within some radius around
+                # try more extreme approaches by smoothing all vertices within some radius around
                 # intersecting vertices
                 if iteration > 25:
                     pinned = self.smooth_overlay(pinned, iters=4) > 0.99
@@ -726,3 +743,84 @@ class Mesh:
         unfixed = self.copy()
         unfixed.vertices = vertices
         return unfixed
+
+
+def is_mesh_castable(obj):
+    """
+    Determine if an object is castable to a `Mesh`
+
+    Parameters
+    ----------
+    obj : any
+        Object to cast.
+
+    Returns
+    -------
+    bool
+        True if castable to `Mesh`.
+    """
+    if isinstance(obj, Mesh):
+        return True
+
+    # check if the input is a voxel mesh
+    try:
+        import voxel as vx
+        if isinstance(obj, vx.Mesh):
+            return True
+    except ImportError:
+        pass
+
+    # as a final test, check if the input is a trimesh
+    try:
+        import trimesh
+        if isinstance(obj, trimesh.Trimesh):
+            return True
+    except ImportError:
+        pass
+
+    return False
+
+
+def cast_mesh(obj, allow_none=True, copy=False):
+    """
+    Cast object to `Mesh`
+
+    Parameters
+    ----------
+    obj : any
+        Object to cast.
+    allow_none : bool
+        Allow for `None` to be successfully passed and returned by cast.
+    copy : bool
+        Return copy if object is already the correct type.
+
+    Returns
+    -------
+    Mesh or None
+        Casted mesh.
+    """
+    if obj is None and allow_none:
+        return obj
+
+    if isinstance(obj, Mesh):
+        return obj.copy() if copy else obj
+
+    # check if the input is a voxel mesh
+    try:
+        import voxel as vx
+        if isinstance(obj, vx.Mesh):
+            return Mesh(obj.vertices.detach().cpu().numpy(),
+                        obj.faces.detach().cpu().numpy(),
+                        space='world')
+    except ImportError:
+        pass
+
+    # as a final test, check if the input is a trimesh
+    try:
+        import trimesh
+        if isinstance(obj, trimesh.Trimesh):
+            return Mesh(obj.vertices, obj.faces, space='world')
+    except ImportError:
+        pass
+
+    raise ValueError('cannot convert type %s to mesh' % type(obj).__name__)

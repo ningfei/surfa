@@ -1,13 +1,19 @@
-import os
-import gzip
-import warnings
 import numpy as np
+
+# NumPy compatibility: handle np.int_ removal in NumPy 2.0
+# In NumPy 1.x, np.int_ is an alias for the platform's native int type
+# In NumPy 2.x, np.int_ was removed; use np.integer for type checking
+if hasattr(np, 'int_'):
+    _np_int_types = (np.int_, np.integer)  # NumPy 1.x: check both for safety
+else:
+    _np_int_types = (np.integer,)          # NumPy 2.x: only np.integer exists
 
 from surfa.io import fsio
 from surfa.io import utils as iou
 from surfa.transform.geometry import ImageGeometry
 from surfa.core.labels import LabelLookup
 from surfa.core.framed import FramedArrayIntents
+from surfa import get_logger
 
 
 class FSNifti1Extension:
@@ -15,16 +21,18 @@ class FSNifti1Extension:
     This class handles Freesurfer Nifti1 header extension IO.
 
     Class variables:
+      log:           Reference to the global surfa logger
       _content:      FSNifti1Extension.Content
     """
 
-    def __init__(self):
+    def __init__(self, log_level=None):
         """
         FSNifti1Extension Constructor
         """
 
         # initialization
         self._content = FSNifti1Extension.Content()
+        self.log = get_logger(log_level)
 
 
     def read(self, fileobj, esize, offset=0):
@@ -55,9 +63,9 @@ class FSNifti1Extension:
         self.content.endian = fsexthdr[0]
         self.content.intent = int.from_bytes(fsexthdr[1:3], byteorder='big')
         self.content.version = fsexthdr[3]
-
-        print(f'[DEBUG] FSNifti1Extension.read(): esize = {esize:6d}')
-        print(f'[DEBUG] FSNifti1Extension.read(): endian = \'{self.content.endian:c}\', intent = {self.content.intent:d}, version = {self.content.version:d}')
+        
+        self.log.debug(f'[DEBUG] FSNifti1Extension.read(): esize = {esize:6d}')
+        self.log.debug(f'[DEBUG] FSNifti1Extension.read(): endian = \'{self.content.endian:c}\', intent = {self.content.intent:d}, version = {self.content.version:d}')
 
         # process Freesurfer Nifti1 extension tag data
         tagdatalen = esize - 12  # exclude esize, ecode, fsexthdr
@@ -66,7 +74,7 @@ class FSNifti1Extension:
             # read tagid (4 bytes), data-length (8 bytes)
             (tag, length) = FSNifti1Extension.read_tag(fileobj)
 
-            print(f'[DEBUG] FSNifti1Extension.read(): remaining taglen = {tagdatalen:6d} (tag = {tag:2d}, length = {length:5d})')
+            self.log.debug(f'[DEBUG] FSNifti1Extension.read(): remaining taglen = {tagdatalen:6d} (tag = {tag:2d}, length = {length:5d})')
 
             if (tag == 0):
                 break
@@ -88,13 +96,6 @@ class FSNifti1Extension:
                 dof = iou.read_int(fileobj, length)
                 self.content.dof = dof
 
-            # ras_xform (TAG_RAS_XFORM = 8)
-            elif (tag == FSNifti1Extension.Tags.ras_xform):
-                self.content.ras_xform = dict(
-                    rotation = iou.read_bytes(fileobj, '>f4', 9).reshape((3, 3), order='F'),
-                    center   = iou.read_bytes(fileobj, '>f4', 3)
-                )
-
             # gcamorph src & trg geoms (warp) (TAG_GCAMORPH_GEOM = 10)
             elif (tag == FSNifti1Extension.Tags.gcamorph_geom):
                 if (not self.content.warpmeta):
@@ -102,6 +103,13 @@ class FSNifti1Extension:
 
                 (self.content.warpmeta['source-geom'], self.content.warpmeta['source-valid'], self.content.warpmeta['source-fname']) = iou.read_geom(fileobj, niftiheaderext=True)
                 (self.content.warpmeta['target-geom'], self.content.warpmeta['target-valid'], self.content.warpmeta['target-fname']) = iou.read_geom(fileobj, niftiheaderext=True)
+            # gcamorph src & trg geoms (warp) (TAG_GCAMORPH_GEOM_PLUSSHEAR = 15)
+            elif (tag == FSNifti1Extension.Tags.gcamorph_geom_plusshear):
+                if (not self.content.warpmeta):
+                    self.content.warpmeta = {}
+
+                (self.content.warpmeta['source-geom'], self.content.warpmeta['source-valid'], self.content.warpmeta['source-fname']) = iou.read_geom(fileobj, niftiheaderext=True, shearless=False)
+                (self.content.warpmeta['target-geom'], self.content.warpmeta['target-valid'], self.content.warpmeta['target-fname']) = iou.read_geom(fileobj, niftiheaderext=True, shearless=False)
             # gcamorph meta (warp: int int float) (TAG_GCAMORPH_META = 13)
             elif (tag == FSNifti1Extension.Tags.gcamorph_meta):
                 if (not self.content.warpmeta):
@@ -129,8 +137,8 @@ class FSNifti1Extension:
             # check if we reach the end
             tagdatalen -= (len_tagheader + length)
             if (tagdatalen < len_tagheader):
-                print(f'[DEBUG] FSNifti1Extension.read(): remaining taglen = {tagdatalen:6d}')
-                break;
+                self.log.debug(f'[DEBUG] FSNifti1Extension.read(): remaining taglen = {tagdatalen:6d}')
+                break
 
         return self.content
 
@@ -163,7 +171,7 @@ class FSNifti1Extension:
             iou.write_int(fileobj, content.version, size=1, byteorder='big')
 
         num_bytes = 4
-        print(f'[DEBUG] FSNifti1Extension.write():              dlen = {num_bytes:6d}')
+        self.log.debug(f'[DEBUG] FSNifti1Extension.write():              dlen = {num_bytes:6d}')
 
         # tag data
         addtaglength = 12
@@ -175,7 +183,8 @@ class FSNifti1Extension:
             tag = FSNifti1Extension.Tags.gcamorph_geom
             length = FSNifti1Extension.getlen_gcamorph_geom(source_fname, target_fname)
             num_bytes += length + addtaglength
-            print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+            self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
             if (not countbytesonly):
                 FSNifti1Extension.write_tag(fileobj, tag, length)
                 iou.write_geom(fileobj,
@@ -189,11 +198,32 @@ class FSNifti1Extension:
                            fname=target_fname,
                            niftiheaderext=True)
 
+            tag = FSNifti1Extension.Tags.gcamorph_geom_plusshear
+            length = FSNifti1Extension.getlen_gcamorph_geom(source_fname, target_fname, shearless=False)
+            num_bytes += length + addtaglength
+            self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
+            if (not countbytesonly):
+                FSNifti1Extension.write_tag(fileobj, tag, length)
+                iou.write_geom(fileobj,
+                           geom=content.warpmeta['source-geom'],
+                           valid=content.warpmeta.get('source-valid', True),
+                           fname=source_fname,
+                           niftiheaderext=True,
+                           shearless=False)
+                iou.write_geom(fileobj,
+                           geom=content.warpmeta['target-geom'],
+                           valid=content.warpmeta.get('target-valid', True),
+                           fname=target_fname,
+                           niftiheaderext=True,
+                           shearless=False)
+
             # gcamorph meta (warp: int int float) (TAG_GCAMORPH_META = 13)
             tag = FSNifti1Extension.Tags.gcamorph_meta
             length = 12
             num_bytes += length + addtaglength
-            print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+            self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
             if (not countbytesonly):
                 FSNifti1Extension.write_tag(fileobj, tag, length)
                 iou.write_bytes(fileobj, content.warpmeta['format'], dtype='>i4')
@@ -206,7 +236,8 @@ class FSNifti1Extension:
             tag = FSNifti1Extension.Tags.end_data
             length = 1  # extra char '*'
             num_bytes += length + addtaglength
-            print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+            self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
             if (not countbytesonly):
                 FSNifti1Extension.write_tag(fileobj, tag, length)
                 extrachar = '*'
@@ -220,7 +251,8 @@ class FSNifti1Extension:
             tag = FSNifti1Extension.Tags.old_colortable
             length = FSNifti1Extension.getlen_labels(content.labels)
             num_bytes += length + addtaglength
-            print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+            self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
             if (not countbytesonly):
                 FSNifti1Extension.write_tag(fileobj, tag, length)
                 fsio.write_binary_lookup_table(fileobj, content.labels)
@@ -231,7 +263,8 @@ class FSNifti1Extension:
                 tag = FSNifti1Extension.Tags.history
                 length = len(hist)
                 num_bytes += length + addtaglength
-                print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+                self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
                 if (not countbytesonly):
                     FSNifti1Extension.write_tag(fileobj, tag, length)
                     fileobj.write(hist.encode('utf-8'))
@@ -240,28 +273,19 @@ class FSNifti1Extension:
         tag = FSNifti1Extension.Tags.dof
         length = 4
         num_bytes += length + addtaglength
-        print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+        self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
         if (not countbytesonly):
             FSNifti1Extension.write_tag(fileobj, tag, length)
             iou.write_int(fileobj, content.dof, size=4)
-
-        # ras_xform (TAG_RAS_XFORM = 8)
-        if (content.ras_xform):
-            tag = FSNifti1Extension.Tags.ras_xform
-            length = 48
-            num_bytes += length + addtaglength
-            print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
-            if (not countbytesonly):
-                FSNifti1Extension.write_tag(fileobj, tag, length)
-                iou.write_bytes(fileobj, np.ravel(content.ras_xform['rotation'], order='F'), '>f4')
-                iou.write_bytes(fileobj, content.ras_xform['center'], '>f4')
 
         # scan_parameters (TAG_SCAN_PARAMETERS = 45)
         if (content.scan_parameters):
             tag = FSNifti1Extension.Tags.scan_parameters
             length = 20 + len(content.scan_parameters['pedir'])
             num_bytes += length + addtaglength
-            print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+            self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
             if (not countbytesonly):
                 FSNifti1Extension.write_tag(fileobj, tag, length)
                 iou.write_bytes(fileobj, content.scan_parameters['te'], '>f4')
@@ -284,7 +308,8 @@ class FSNifti1Extension:
         tag = FSNifti1Extension.Tags.end_data
         length = 1  # extra char '*'
         num_bytes += length + addtaglength
-        print(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+        self.log.debug(f'[DEBUG] FSNifti1Extension.write(): +{length:5d}, +{addtaglength:d}, dlen = {num_bytes:6d}, TAG = {tag:2d}')
+
         if (not countbytesonly):
             FSNifti1Extension.write_tag(fileobj, tag, length)
             extrachar = '*'
@@ -364,7 +389,7 @@ class FSNifti1Extension:
 
 
     @staticmethod
-    def getlen_gcamorph_geom(fname_source, fname_target):
+    def getlen_gcamorph_geom(fname_source, fname_target, shearless=True):
         """
         Calculate total bytes that will be written for the labels.
 
@@ -383,6 +408,8 @@ class FSNifti1Extension:
 
         # See freesurfer/utils/fstagsio.cpp::getlen_gcamorph_geom().
         num_bytes = 2 * 80
+        if (not shearless):
+            num_bytes += 2 * 12  # 2 * 3 * 4 bytes (3 shear float numbers each)
         num_bytes += len(fname_source)
         num_bytes += len(fname_target)
 
@@ -407,16 +434,20 @@ class FSNifti1Extension:
 
         This class defines the tags recognized in surfa.
         It is a subset of tag IDs defined in freesurfer/include/tags.h
+
+        TAG_RAS_XFORM is also output by Freesurfer for FS nifti1 header extension only to store shearless rotation and center parameters.
+        This is to prevent precision loss from sform/qform decompose and compose when nii is read and written in Freesurfer.
+        The tag is not necessary for Surfa.
         """
 
-        old_colortable  = 1    # TAG_OLD_COLORTABLE
-        history         = 3    # TAG_CMDLINE
-        dof             = 7    # TAG_DOF
-        ras_xform       = 8    # TAG_RAS_XFORM
-        gcamorph_geom   = 10   # TAG_GCAMORPH_GEOM
-        gcamorph_meta   = 13   # TAG_GCAMORPH_META
-        scan_parameters = 45   # TAG_SCAN_PARAMETERS
-        end_data        = -1   # TAG_END_NIIHDREXTENSION
+        old_colortable  = 1           # TAG_OLD_COLORTABLE
+        history         = 3           # TAG_CMDLINE
+        dof             = 7           # TAG_DOF
+        gcamorph_geom   = 10          # TAG_GCAMORPH_GEOM
+        gcamorph_meta   = 13          # TAG_GCAMORPH_META
+        gcamorph_geom_plusshear = 15  # information output under gcamorph_geom + shear components
+        scan_parameters = 45          # TAG_SCAN_PARAMETERS
+        end_data        = -1          # TAG_END_NIIHDREXTENSION
 
 
     class Content:
@@ -543,7 +574,7 @@ class FSNifti1Extension:
             self.version = 1
             self.intent = image.metadata.get('intent', FramedArrayIntents.mri)
             self.dof = 1
-            if isinstance(self.intent, np.int_):
+            if isinstance(self.intent, _np_int_types):
                 self.intent = self.intent.item()  # convert numpy int to python int
 
             if self.intent == FramedArrayIntents.warpmap:

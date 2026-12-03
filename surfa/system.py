@@ -4,6 +4,8 @@ import platform
 import subprocess as sp
 import warnings
 
+import numpy as np
+
 
 # reformat default warning message to make it a bit more mininalistic
 def formatwarning(message, category, filename, lineno, line=None):
@@ -93,7 +95,7 @@ def hostname(short=True):
     return node
 
 
-def vmpeak():
+def vmpeak(pid=None):
     """
     Return the peak memory usage of the process in kilobytes.
 
@@ -101,7 +103,10 @@ def vmpeak():
     """
     # TODO: switch to this (portable across platforms)
     # return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    procstatus = '/proc/self/status'
+    if (pid is None):
+        procstatus = '/proc/self/status'
+    else:
+        procstatus = os.path.join('/proc', str(pid), 'status')
     if os.path.exists(procstatus):
         with open(procstatus, 'r') as file:
             for line in file:
@@ -146,3 +151,43 @@ def readlines(filename):
     with open(filename) as file:
         content = file.read().splitlines()
     return content
+
+
+def kdtree_workers(workers=None):
+    """
+    Number of workers to use for SciPy KD-tree queries.
+
+    An explicit `workers` value takes precedence. Otherwise the optional
+    ``SURFA_NUM_THREADS`` environment variable is read, so that a
+    process-level CPU cap (e.g. the cores allocated to a batch job) can be
+    respected without changing any code. SciPy interprets ``-1`` as "use all
+    CPUs reported by the OS", which oversubscribes shared or cgroup-limited
+    nodes.
+
+    Parameters
+    ----------
+    workers : int, optional
+        Explicit number of workers: ``-1`` (all CPUs) or a positive integer.
+        If None (default), ``SURFA_NUM_THREADS`` decides.
+
+    Returns
+    -------
+    int
+        ``-1`` (all CPUs; the default when neither is given) or a positive
+        number of workers.
+    """
+    if workers is not None:
+        if isinstance(workers, bool) or not isinstance(workers, (int, np.integer)) \
+                or workers == 0 or workers < -1:
+            raise ValueError(f'workers must be -1 or a positive integer, got {workers!r}')
+        return int(workers)
+    value = os.environ.get('SURFA_NUM_THREADS', '').strip()
+    if not value:
+        return -1
+    try:
+        workers = int(value)
+    except ValueError:
+        workers = 0
+    if workers == 0 or workers < -1:
+        raise ValueError(f'SURFA_NUM_THREADS must be -1 or a positive integer, got {value!r}')
+    return workers

@@ -93,11 +93,19 @@ class Affine:
         square[: mat.shape[0], :] = mat
         self._matrix = square
 
-    def __array__(self):
+    def __array__(self, dtype=None, copy=None):
         """
         Ensure affines can be cleanly casted to np.ndarray
         """
-        return self.matrix
+        matrix = self.matrix
+        if dtype is not None:
+            dtype = np.dtype(dtype)
+            if copy is False and dtype != matrix.dtype:
+                raise ValueError('unable to avoid copy while creating an array as requested')
+            matrix = matrix.astype(dtype, copy=copy is True)
+        elif copy is True:
+            matrix = matrix.copy()
+        return matrix
 
     def __getitem__(self, index):
         """
@@ -334,7 +342,7 @@ class Affine:
 
         Returns
         -------
-        float
+        Affine
             Converted affine transform.
         """
         source = self.source if source is None else transform.cast_image_geometry(source)
@@ -375,7 +383,7 @@ class Affine:
                 b = source.affine(space, 'world')
                 affine = a @ affine @ b
 
-        # the matrix multiplication above should propogate space and geometry info
+        # the matrix multiplication above should propagate space and geometry info
         # correctly, but in a few cases, the matmul is skipped, so let's just return
         # a new affine object with the correct information
         return Affine(affine.matrix, source=source, target=target, space=space)
@@ -491,7 +499,7 @@ class Affine:
         eye = np.eye(self.ndim, dtype=ftype)
         out = (aff[:-1, :-1] - eye) @ grid + aff[:-1, -1:]
         out = np.transpose(out)
-        out = np.reshape(out, newshape=(*self.target.shape, -1))
+        out = np.reshape(out, (*self.target.shape, -1))
 
         out = Warp(out, source=self.source, target=self.target)
         if format is not None:
@@ -820,7 +828,7 @@ def random_affine(
     check_array(scale_range, shape=2, name='scale range')
     check_array(shear_range, shape=2, name='shear range')
 
-    # compose from random paramters
+    # compose from random parameters
     aff = compose_affine(
         translation=np.random.uniform(*translation_range, size=ndim),
         rotation=np.random.uniform(*rotation_range, size=(1 if ndim == 2 else 3)),

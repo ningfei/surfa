@@ -64,7 +64,9 @@ def write_int(file, value, size=4, signed=True, byteorder='big'):
     byteorder : str
         Memory byte order.
     """
-    file.write(value.to_bytes(size, byteorder=byteorder, signed=signed))
+    # to avoid 'AttributeError: 'numpy.int32' object has no attribute 'to_bytes'' in numpy 2.0,
+    # cast numpy.int32 to a native Python int
+    file.write(int(value).to_bytes(size, byteorder=byteorder, signed=signed))
 
 
 def read_bytes(file, dtype, count=1):
@@ -86,7 +88,16 @@ def read_bytes(file, dtype, count=1):
         The read dtype array.
     """
     dtype = np.dtype(dtype)
-    value = np.fromstring(file.read(dtype.itemsize * count), dtype=dtype)
+
+    # numpy.frombuffer() creates a read-only array if the input buffer is immutable
+    # to get a writable array
+    # 1. create a mutable buffer (bytearray) of a specific size
+    buffer_size = dtype.itemsize * count
+    buf = bytearray(buffer_size)
+    file.readinto(buf)
+
+    # 2. pass the mutable buffer to frombuffer
+    value = np.frombuffer(buf, dtype=dtype)
     if count == 1:
         return value[0]
     return value
@@ -108,7 +119,7 @@ def write_bytes(file, value, dtype):
     file.write(np.asarray(value).astype(dtype, copy=False).tobytes())
 
 
-def read_geom(file, niftiheaderext=False):
+def read_geom(file, niftiheaderext=False, shearless=True):
     """
     Read an image geometry from a binary file buffer. See VOL_GEOM.read() in mri.h.
 
@@ -129,12 +140,21 @@ def read_geom(file, niftiheaderext=False):
         If True, write for nifti header extension.
     """
     valid = bool(read_bytes(file, '>i4', 1))
-    geom = ImageGeometry(
-        shape=read_bytes(file, '>i4', 3).astype(int),
-        voxsize=read_bytes(file, '>f4', 3),
-        rotation=read_bytes(file, '>f4', 9).reshape((3, 3), order='F'),
-        center=read_bytes(file, '>f4', 3),
-    )
+    if (shearless):
+        geom = ImageGeometry(
+            shape=read_bytes(file, '>i4', 3).astype(int),
+            voxsize=read_bytes(file, '>f4', 3),
+            rotation=read_bytes(file, '>f4', 9).reshape((3, 3), order='F'),
+            center=read_bytes(file, '>f4', 3),
+        )
+    else:
+        geom = ImageGeometry(
+            shape=read_bytes(file, '>i4', 3).astype(int),
+            voxsize=read_bytes(file, '>f4', 3),
+            rotation=read_bytes(file, '>f4', 9).reshape((3, 3), order='F'),
+            center=read_bytes(file, '>f4', 3),
+            shear=read_bytes(file, '>f4', 3)
+        )        
 
     len_fname_max = 512
     if (not niftiheaderext):
@@ -154,7 +174,7 @@ def read_geom(file, niftiheaderext=False):
     return geom, valid, fname
 
 
-def write_geom(file, geom, valid=True, fname='', niftiheaderext=False):
+def write_geom(file, geom, valid=True, fname='', niftiheaderext=False, shearless=True):
     """
     Write an image geometry to a binary file buffer. See VOL_GEOM.write() in mri.h.
 
@@ -173,11 +193,15 @@ def write_geom(file, geom, valid=True, fname='', niftiheaderext=False):
     """
     write_bytes(file, valid, '>i4')
 
-    voxsize, rotation, center = geom.shearless_components()
+    voxsize, rotation, center, shear = geom.voxsize, geom.rotation, geom.center, geom.shear
+    if (shearless):
+        voxsize, rotation, center = geom.shearless_components()
     write_bytes(file, geom.shape, '>i4')
     write_bytes(file, voxsize, '>f4')
     write_bytes(file, np.ravel(rotation, order='F'), '>f4')
     write_bytes(file, center, '>f4')
+    if (not shearless):
+        write_bytes(file, shear, '>f4')
 
     len_fname_max = 512
     if (not niftiheaderext):

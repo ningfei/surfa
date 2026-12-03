@@ -88,16 +88,18 @@ def interpolate(source, target_shape, method, affine=None, disp=None, fill=0):
     interp_func = globals().get(f'interp_3d_{order}_{method}')
 
     # speeds up if conditionals are computed outside of function (TODO is this even true?)
-    shape = np.asarray(target_shape).astype('int64')
+    shape = np.asarray(target_shape).astype('int')
 
     # ensure correct byteorder
     # TODO maybe this should be done at read-time?
     swap_byteorder = sys.byteorder == 'little' and '>' or '<'
-    source = source.byteswap().newbyteorder() if source.dtype.byteorder == swap_byteorder else source
+    if source.dtype.byteorder == swap_byteorder:
+        # NumPy 2 removed ndarray.newbyteorder(); use a dtype view instead.
+        source = source.byteswap().view(source.dtype.newbyteorder('='))
 
     # a few types aren't supported, so let's just convert to float and convert back if necessary
     unsupported_dtype = None
-    if source.dtype in (np.bool8,):
+    if source.dtype in (np.bool_,):
         unsupported_dtype = source.dtype
         source = source.astype(np.float32)
 
@@ -131,7 +133,7 @@ ctypedef fused datatype:
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def interp_3d_fortran_nearest(const datatype[::1, :, :, :] source,
-                              np.ndarray[np.int64_t, ndim=1] target_shape,
+                              np.ndarray[np.intp_t, ndim=1] target_shape,
                               const float[:, ::1] mat,
                               const float[::1, :, :, :] disp,
                               datatype fill_value,
@@ -243,7 +245,7 @@ def interp_3d_fortran_nearest(const datatype[::1, :, :, :] source,
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def interp_3d_fortran_linear(const datatype[::1, :, :, :] source,
-                             np.ndarray[np.int64_t, ndim=1] target_shape,
+                             np.ndarray[np.intp_t, ndim=1] target_shape,
                              const float[:, ::1] mat,
                              const float[::1, :, :, :] disp,
                              datatype fill_value,
@@ -381,7 +383,7 @@ def interp_3d_fortran_linear(const datatype[::1, :, :, :] source,
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def interp_3d_contiguous_nearest(const datatype[:, :, :, ::1] source,
-                                 np.ndarray[np.int64_t, ndim=1] target_shape,
+                                 np.ndarray[np.intp_t, ndim=1] target_shape,
                                  const float[:, ::1] mat,
                                  const float[:, :, :, ::1] disp,
                                  datatype fill_value,
@@ -493,7 +495,7 @@ def interp_3d_contiguous_nearest(const datatype[:, :, :, ::1] source,
 @cython.boundscheck(False)
 @cython.wraparound(False)
 def interp_3d_contiguous_linear(const datatype[:, :, :, ::1] source,
-                                np.ndarray[np.int64_t, ndim=1] target_shape,
+                                np.ndarray[np.intp_t, ndim=1] target_shape,
                                 const float[:, ::1] mat,
                                 const float[:, :, :, ::1] disp,
                                 datatype fill_value,
